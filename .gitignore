@@ -53,3 +53,15 @@ rsconnect/
 src/*.o
 src/*.so
 src/*.dll
+
+# Raw insurance data
+data/
+
+# R local files
+.Rhistory
+.RData
+.Ruserdata
+.Rproj.user/
+
+# macOS system files
+.DS_Store
