@@ -176,3 +176,7 @@ used to support reproducibility.
 
 This project is intended for educational and
 actuarial research purposes.
+
+## Full Research Report
+
+https://yuxiliu-168.github.io/auto-insurance-pricing-glm/
