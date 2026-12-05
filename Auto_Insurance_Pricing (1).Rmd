@@ -1,0 +1,1097 @@
+---
+title: "Auto Insurance Pricing & Risk Classification"
+author: "Yuxi Liu"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    theme: cosmo
+---
+
+```{r}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = TRUE,
+  message = FALSE
+)
+
+library(dplyr)
+library(ggplot2)
+
+dir.create("data", showWarnings = FALSE)
+dir.create("figures", showWarnings = FALSE)
+dir.create("results", showWarnings = FALSE)
+
+set.seed(2026)
+```
+# Executive Summary
+
+This project investigates how driver and vehicle characteristics relate to automobile insurance claims costs using the French Motor Third-Party Liability Insurance dataset. After data cleaning and reconciliation, 668,896 policy records were retained for analysis.
+
+A frequency-severity modeling framework was developed in R using a Poisson GLM for claim frequency and a Gamma GLM for claim severity. The two models were combined to estimate annual pure premiums and evaluated on 133,780 held-out policies.
+
+The results show that the highest predicted risk group had an observed pure premium of approximately EUR 392 per exposure year, compared with EUR 104 for the lowest predicted risk group. However, the model reduced exposure-weighted MSE by only 0.013% relative to the portfolio-average benchmark, while the overall actual-to-expected loss ratio was 0.922.
+
+Overall, the model demonstrates potential for distinguishing between broad levels of insurance risk. However, further improvements in model calibration and the treatment of extreme claims are necessary before the results can support commercial pricing decisions.
+
+# Business Background
+
+Insurance companies need to estimate the expected claims cost of each policyholder before determining an appropriate premium. However, policyholders with different driver and vehicle characteristics may have different levels of risk.
+
+If all policyholders are assigned the same expected claims cost, lower-risk customers may be charged more than their expected risk would suggest, while higher-risk customers may be charged less. Therefore, identifying differences in risk is an important part of actuarial pricing.
+
+In this project, claim frequency and claim severity are modeled separately because a higher expected claims cost may result from more frequent claims, more expensive claims, or a combination of both. This approach allows the model to provide a clearer explanation of the factors associated with insurance risk.
+
+# Data Collection
+
+The data used in this project come from the publicly available French Motor Third-Party Liability Insurance dataset (freMTPL2), provided through CASdatasets.
+
+The dataset consists of two related tables. The frequency dataset contains policy-level information, including claim counts, exposure, driver age, vehicle age, vehicle power, bonus-malus scores, and population density. In contrast, the severity dataset contains individual claim amounts.
+
+Both datasets are linked through the policy identifier (IDpol). Combining these two sources allows claim frequency, claim severity, and total claims costs to be analyzed within the same pricing framework.
+
+To ensure reproducibility, a fixed version of the original dataset is downloaded directly from the source repository.
+
+Data source: [CASdatasets - French Motor Third-Party Liability Insurance](https://dutangc.github.io/CASdatasets/reference/freMTPL.html).
+```{r}
+# Fixed source version for reproducibility
+source_url <- paste0(
+  "https://raw.githubusercontent.com/dutangc/CASdatasets/",
+  "c49cbbb37235fc49616cac8ccac32e1491cdc619/data/"
+)
+
+if (!file.exists("data/freMTPL2freq.rda")) {
+  download.file(
+    paste0(source_url, "freMTPL2freq.rda"),
+    "data/freMTPL2freq.rda",
+    mode = "wb"
+  )
+}
+
+if (!file.exists("data/freMTPL2sev.rda")) {
+  download.file(
+    paste0(source_url, "freMTPL2sev.rda"),
+    "data/freMTPL2sev.rda",
+    mode = "wb"
+  )
+}
+
+load("data/freMTPL2freq.rda")
+load("data/freMTPL2sev.rda")
+
+freq <- as.data.frame(freMTPL2freq)
+sev <- as.data.frame(freMTPL2sev)
+
+dim(freq)
+dim(sev)
+
+head(freq)
+head(sev)
+
+str(freq)
+str(sev)
+```
+The original frequency dataset contains `r format(nrow(freq), big.mark = ",")` policy records and `r ncol(freq)` variables, while the severity dataset contains `r format(nrow(sev), big.mark = ",")` claim amount records. Together, these datasets provide the exposure and claims information required to develop the frequency-severity pricing model.
+
+# Data Cleaning and Reconciliation
+
+## Initial Data Assessment
+
+Before developing the pricing model, I examined both datasets for missing values, duplicated policy identifiers, invalid exposures, and inconsistencies in claim records.
+
+Particular attention was given to exposure and claim amounts because exposure is used to calculate annual claim frequency, while the Gamma severity model requires strictly positive claim amounts.
+
+These checks help identify data quality issues that could affect the reliability of the estimated pure premiums.
+
+```{r}
+# Missing values
+colSums(is.na(freq))
+colSums(is.na(sev))
+
+# Duplicate policy IDs in frequency data
+sum(duplicated(freq$IDpol))
+
+# Exposure distribution
+summary(freq$Exposure)
+
+# Claim count distribution
+table(freq$ClaimNb)
+
+# Claim amount distribution
+summary(sev$ClaimAmount)
+
+# Claims without matching policies
+sum(!sev$IDpol %in% freq$IDpol)
+```
+The initial data assessment identified no missing values or duplicated policy identifiers in the frequency dataset. However, 195 claim amount records could not be matched to the corresponding policy records.
+
+In addition, claim amounts ranged from EUR 1 to approximately EUR 4.08 million, with a median of EUR 1,172 and a mean of EUR 2,279. The substantial difference between the median and maximum indicates a highly right-skewed distribution, suggesting that extreme claims may influence severity estimation.
+
+## Data Aggregation and Reconciliation
+
+Since a single policy may contain multiple claim records, directly joining the two original datasets could duplicate policy information and overstate total exposure.
+
+To avoid this issue, claim records are first aggregated by policy identifier to calculate the number of recorded claims, the number of positive-cost claims, and total positive claim amounts. The aggregated claim information is then joined to the frequency dataset.
+
+After the merge, the original reported claim count is compared with the number of available claim amount records to identify inconsistencies between the two datasets.
+
+```{r}
+sev_summary <- sev %>%
+  group_by(IDpol) %>%
+  summarise(
+    RecordedRows = n(),
+    InvalidAmount = any(
+      !is.finite(ClaimAmount) | ClaimAmount < 0
+    ),
+    PositiveClaims = sum(
+      is.finite(ClaimAmount) & ClaimAmount > 0,
+      na.rm = TRUE
+    ),
+    TotalLoss = sum(
+      ClaimAmount[
+        is.finite(ClaimAmount) & ClaimAmount > 0
+      ]
+    ),
+    .groups = "drop"
+  )
+
+stopifnot(!anyDuplicated(freq$IDpol))
+
+merged <- freq %>%
+  left_join(sev_summary, by = "IDpol") %>%
+  mutate(
+    RecordedRows = coalesce(RecordedRows, 0L),
+    PositiveClaims = coalesce(PositiveClaims, 0L),
+    TotalLoss = coalesce(TotalLoss, 0),
+    InvalidAmount = coalesce(InvalidAmount, FALSE)
+  )
+
+head(merged)
+```
+
+```{r}
+table(
+  CountMatched =
+    merged$ClaimNb == merged$RecordedRows,
+  useNA = "ifany"
+)
+
+sum(
+  merged$ClaimNb > 0 &
+    merged$RecordedRows == 0,
+  na.rm = TRUE
+)
+```
+## Final Data Cleaning Rules
+
+The final modeling dataset retains policies with positive exposure, valid driver and vehicle characteristics, and consistent claim counts across the frequency and severity datasets.
+
+Policies containing negative or non-finite claim amounts are excluded. In addition, zero-cost claims are not included in the modeled claim frequency or severity, meaning that the pricing model specifically estimates the cost of positive-cost claims.
+
+Although these cleaning rules improve consistency between the two datasets, excluding unmatched or invalid records may affect the representativeness of the final sample. Therefore, the impact of data cleaning is assessed by comparing policy counts, exposure, and reported claims before and after cleaning.
+
+```{r}
+pricing <- merged %>%
+  filter(
+    is.finite(Exposure),
+    Exposure > 0,
+    is.finite(DrivAge),
+    DrivAge >= 18,
+    is.finite(VehAge),
+    VehAge >= 0,
+    is.finite(BonusMalus),
+    BonusMalus > 0,
+    is.finite(Density),
+    Density >= 0,
+    !is.na(VehPower),
+    !InvalidAmount,
+    ClaimNb == RecordedRows
+  ) %>%
+  mutate(
+    Frequency = PositiveClaims / Exposure,
+
+    Severity = ifelse(
+      PositiveClaims > 0,
+      TotalLoss / PositiveClaims,
+      NA_real_
+    ),
+
+    PurePremium = TotalLoss / Exposure
+  )
+
+data_audit <- data.frame(
+  Stage = c("Original policies", "Cleaned policies"),
+  Policies = c(nrow(freq), nrow(pricing)),
+  Exposure = c(
+    sum(freq$Exposure, na.rm = TRUE),
+    sum(pricing$Exposure)
+  ),
+  ReportedClaims = c(
+    sum(freq$ClaimNb, na.rm = TRUE),
+    sum(pricing$ClaimNb)
+  )
+)
+
+data_audit
+
+write.csv(
+  data_audit,
+  "results/data_audit.csv",
+  row.names = FALSE
+)
+```
+## Data Cleaning Results
+
+Following data cleaning and reconciliation, 668,896 policies were retained from the original 678,013 records, representing 98.66% of the original dataset.
+
+Although the cleaned dataset retains 98.72% of the original exposure, it retains only 73.25% of the original reported claims. In particular, 9,117 policies had inconsistent claim counts across the two datasets, including 9,116 policies with reported claims but no matching claim amount records.
+
+Therefore, while the cleaning process improves consistency between claim counts and claim amounts, the excluded records represent a substantial proportion of the original claims. This may introduce selection bias and should be considered when interpreting the estimated claim frequency and pure premiums.
+
+# Calculate Frequency, Severity and Pure Premium
+
+Three key actuarial measures are calculated to summarize the historical claims experience of the cleaned portfolio: claim frequency, claim severity, and pure premium.
+
+Claim frequency measures the number of positive-cost claims per exposure year, while claim severity measures the average cost of a positive-cost claim. Pure premium combines these two measures to represent the average claims cost per exposure year.
+
+These measures are calculated using aggregate claims and exposure rather than simple averages across individual policies, ensuring that differences in exposure are properly considered.
+$$
+\text{Frequency} =
+\frac{\text{Number of Claims}}{\text{Total Exposure}}
+$$
+
+$$
+\text{Severity} =
+\frac{\text{Total Claims Cost}}{\text{Number of Claims}}
+$$
+
+$$
+\text{Pure Premium} =
+\text{Frequency} \times \text{Severity}
+$$
+```{r}
+portfolio_summary <- pricing %>%
+  summarise(
+    Policies = n(),
+    TotalExposure = sum(Exposure),
+    TotalClaims = sum(PositiveClaims),
+    TotalLoss = sum(TotalLoss),
+
+    Frequency = TotalClaims / TotalExposure,
+    Severity = TotalLoss / TotalClaims,
+    PurePremium = TotalLoss / TotalExposure
+  )
+
+portfolio_summary
+
+write.csv(
+  portfolio_summary,
+  "results/portfolio_summary.csv",
+  row.names = FALSE
+)
+```
+The cleaned portfolio contains 668,896 policies, representing 353,893.2 exposure years, with 26,443 positive-cost claims and total claims costs of approximately EUR 59.91 million.
+
+The observed annual claim frequency is 0.0747, meaning that approximately 7.47 positive-cost claims occur per 100 exposure years. Meanwhile, the average claim severity is EUR 2,265.58. Combining these two measures results in an observed annual pure premium of EUR 169.28.
+
+This pure premium provides a reference point for the overall claims cost of the portfolio. However, assigning the same expected claims cost to every policyholder would overlook potential differences in individual risk characteristics. Therefore, the following exploratory analysis examines how claims experience varies across different risk groups before developing the frequency-severity pricing model.
+
+# Exploratory Data Analysis
+
+## Risk Factor Selection and Grouping
+
+Five risk factors are considered in this study: driver age, vehicle age, vehicle power, bonus-malus score, and population density.
+
+Driver age and vehicle age are grouped into categories to allow for potentially nonlinear relationships with claims costs. For example, the risk associated with an additional year of driving age may not be the same across all age groups.
+
+In addition, population density is log-transformed to reduce the influence of highly populated areas and allow its relationship with claims costs to be modeled on a different scale.
+
+These variables are selected because they represent different aspects of insurance risk, including driver characteristics, vehicle characteristics, historical claims experience, and driving environment.
+| Risk Factor | Potential Relevance to Insurance Risk |
+|---|---|
+| Driver Age | Driving experience and behavior |
+| Vehicle Age | Vehicle condition and safety features |
+| Vehicle Power | Vehicle performance and driving characteristics |
+| Bonus-Malus | Historical claims-related insurance experience |
+| Population Density | Traffic conditions and accident exposure |
+```{r}
+pricing <- pricing %>%
+  mutate(
+    DriverAgeGroup = cut(
+      DrivAge,
+      breaks = c(18, 25, 35, 50, 65, Inf),
+      right = FALSE,
+      labels = c(
+        "18-24", "25-34", "35-49",
+        "50-64", "65+"
+      )
+    ),
+
+    VehicleAgeGroup = cut(
+      VehAge,
+      breaks = c(0, 3, 8, 15, Inf),
+      right = FALSE,
+      labels = c(
+        "0-2", "3-7", "8-14", "15+"
+      )
+    ),
+
+    LogDensity = log1p(Density)
+  )
+
+table(pricing$DriverAgeGroup)
+table(pricing$VehicleAgeGroup)
+```
+
+# Split training and testing dataset
+The cleaned dataset is randomly divided into an 80% training set and a 20% testing set.
+
+The training set is used for exploratory analysis, model development, and parameter estimation. In contrast, the testing set is reserved for evaluating predictive performance on policies that were not used during model training.
+
+A fixed random seed is used to ensure that the data split and subsequent analysis can be reproduced.
+```{r}
+set.seed(2026)
+
+train_index <- sample(
+  seq_len(nrow(pricing)),
+  size = floor(0.8 * nrow(pricing))
+)
+
+training <- pricing[train_index, ]
+testing <- pricing[-train_index, ]
+
+nrow(training)
+nrow(testing)
+
+# Confirm no overlapping policies
+length(
+  intersect(training$IDpol, testing$IDpol)
+)
+```
+The resulting training dataset contains `r format(nrow(training), big.mark = ",")` policies, while the testing dataset contains `r format(nrow(testing), big.mark = ",")` policies.
+
+The number of overlapping policy identifiers is `r length(intersect(training$IDpol, testing$IDpol))`, confirming that the two datasets are separate if this value is zero.
+
+## Risk Analysis by Driver Age
+
+To examine how insurance risk varies across driver age groups, observed claim frequency, average claim severity, and pure premium are calculated separately for each category using the training dataset.
+
+This comparison provides an initial understanding of differences in claims experience before controlling for other risk factors in the regression models.
+
+```{r}
+age_summary <- training %>%
+  group_by(DriverAgeGroup) %>%
+  summarise(
+    Policies = n(),
+    Exposure = sum(Exposure),
+    Claims = sum(PositiveClaims),
+    Loss = sum(TotalLoss),
+
+    Frequency = Claims / Exposure,
+    Severity = ifelse(
+      Claims > 0,
+      Loss / Claims,
+      NA_real_
+    ),
+    PurePremium = Loss / Exposure,
+
+    .groups = "drop"
+  )
+
+age_summary
+```
+
+# Claim Frequency
+
+```{r}
+p_age <- ggplot(
+  age_summary,
+  aes(
+    x = DriverAgeGroup,
+    y = Frequency
+  )
+) +
+  geom_col(fill = "purple") +
+  labs(
+    title = "Claim Frequency by Driver Age",
+    x = "Driver Age Group",
+    y = "Claims per Exposure Year"
+  ) +
+  theme_minimal()
+
+p_age
+
+ggsave(
+  "figures/frequency_by_driver_age.png",
+  p_age,
+  width = 8,
+  height = 5,
+  dpi = 300
+)
+```
+The observed claim frequency decreases across the five driver age groups. Drivers aged 18–24 have the highest frequency, at 16.02 claims per 100 exposure years, while drivers aged 65 and above have the lowest frequency, at 6.02 claims per 100 exposure years.
+
+In particular, the youngest age group has an observed claim frequency approximately 2.66 times that of the oldest group. However, these differences may also reflect other characteristics, such as vehicle power and previous claims experience. Therefore, a multivariable model is required to assess the relationship between driver age and claim frequency after controlling for other risk factors.
+
+# Pure Premium
+
+```{r}
+p_premium <- ggplot(
+  age_summary,
+  aes(
+    x = DriverAgeGroup,
+    y = PurePremium
+  )
+) +
+  geom_col(fill = "purple") +
+  labs(
+    title = "Observed Pure Premium by Driver Age",
+    x = "Driver Age Group",
+    y = "Pure Premium (EUR per Year)"
+  ) +
+  theme_minimal()
+
+p_premium
+
+ggsave(
+  "figures/pure_premium_by_driver_age.png",
+  p_premium,
+  width = 8,
+  height = 5,
+  dpi = 300
+)
+```
+The pure premium comparison reveals an even greater difference across driver age groups. Drivers aged 18–24 have the highest observed annual pure premium of EUR 1,039.24, approximately 8.13 times the EUR 127.90 observed for drivers aged 65 and above.
+
+This difference is driven by both claim frequency and severity. In particular, the youngest age group has an annual claim frequency of 0.1602 and an average claim severity of EUR 6,488.59, compared with a frequency of approximately 0.0602 and a severity of EUR 2,125 for the oldest group.
+
+These results suggest that higher claims costs among younger drivers are associated with both more frequent and more expensive claims. However, extreme losses may contribute to the unusually high severity. Therefore, frequency and severity are modeled separately to better understand the underlying risk differences.
+
+# Claim Frequency Modeling
+
+## Poisson GLM
+
+A Poisson generalized linear model with a log link is used to estimate claim frequency. The Poisson distribution is appropriate as an initial modeling choice because claim counts are non-negative integers.
+
+Since policies may have different exposure periods, the logarithm of exposure is included as an offset. This allows the model to distinguish differences in underlying claim frequency from differences caused solely by the length of the insurance coverage period.
+
+The model includes driver age group, vehicle age group, vehicle power, bonus-malus score, and log-transformed population density as explanatory variables.
+$$
+N_i \sim \text{Poisson}(\mu_i)
+$$
+
+$$
+\log(\mu_i)
+=
+\log(E_i)+\beta_0+\sum_{j=1}^{p}\beta_j x_{ij}
+$$
+
+where \(N_i\) represents the claim count and \(E_i\) represents the exposure of policy \(i\).
+
+```{r}
+freq_model <- glm(
+  PositiveClaims ~
+    DriverAgeGroup +
+    VehicleAgeGroup +
+    VehPower +
+    BonusMalus +
+    LogDensity +
+    offset(log(Exposure)),
+
+  family = poisson(link = "log"),
+  data = training
+)
+
+summary(freq_model)
+
+freq_model$converged
+```
+The Poisson frequency model converged successfully after six Fisher scoring iterations. The residual deviance decreased from 136,596 to 131,320 after including the selected risk factors, indicating an improvement in fit relative to the intercept-only model.
+
+However, the improvement in training model fit does not necessarily imply strong predictive performance. Therefore, the dispersion statistic and out-of-sample results are examined before drawing conclusions about the model's suitability for insurance pricing.
+
+# Overdispersion
+
+```{r}
+dispersion <- sum(
+  residuals(
+    freq_model,
+    type = "pearson"
+  )^2
+) / df.residual(freq_model)
+
+dispersion
+```
+The estimated Pearson dispersion statistic is 1.755, which is substantially above the theoretical value of one. This indicates overdispersion, suggesting that the variability in claim counts is greater than the standard Poisson model assumes.
+
+As a result, the Poisson model may underestimate standard errors and overstate the statistical significance of certain risk factors. Although the model can still provide useful frequency estimates, its statistical inference should be interpreted with caution.
+
+Therefore, the Poisson GLM is retained as an initial pricing model, while a Negative Binomial model could be considered in future analysis to better account for the additional variability.
+
+# Explain Risk Relativities
+
+```{r}
+frequency_relativities <- data.frame(
+  Variable = names(coef(freq_model)),
+  Coefficient = coef(freq_model),
+  Relativity = exp(coef(freq_model))
+)
+
+frequency_relativities
+
+write.csv(
+  frequency_relativities,
+  "results/frequency_relativities.csv",
+  row.names = FALSE
+)
+```
+# Interpretation of Frequency Risk Relativities
+
+The estimated risk relativities reveal several differences in expected claim frequency after controlling for the other modeled risk factors.
+
+For example, drivers aged 25–34 have an estimated claim frequency 20.09% lower than drivers aged 18–24. In contrast, drivers aged 35–49 and 50–64 have estimated frequencies 9.06% and 11.91% higher than the reference group, respectively.
+
+Interestingly, these adjusted results differ from the observed age-group frequencies in the exploratory analysis. This suggests that differences in other risk characteristics may partly explain the initially high frequency observed among younger drivers.
+
+In addition, a one-point increase in the bonus-malus score is associated with a 2.64% increase in expected claim frequency, while vehicles aged 15 years or older have an estimated frequency 22.34% lower than vehicles aged 0–2 years.
+
+These relativities provide a basis for developing risk-based rating factors. However, given the observed overdispersion, the statistical significance of the estimated coefficients should be interpreted with caution.
+
+# Claim Severity Modeling
+
+## Severity Data Preparation
+
+While the frequency model estimates how often claims occur, the severity model focuses on the expected cost of a positive-cost claim.
+
+Therefore, only training policies with positive claim counts and positive average claim amounts are included in the severity analysis. This allows the two components of insurance risk to be modeled separately before estimating the overall expected claims cost.
+
+```{r}
+severity_train <- training %>%
+  filter(
+    PositiveClaims > 0,
+    Severity > 0,
+    is.finite(Severity)
+  )
+
+nrow(severity_train)
+
+summary(severity_train$Severity)
+```
+The severity dataset contains 19,942 training policies with positive claim amounts. The median policy-level average severity is EUR 1,172, while the mean is approximately EUR 2,256.
+
+However, the maximum observed severity reaches approximately EUR 4.08 million. The large difference between typical and extreme claim amounts indicates a strongly right-skewed distribution and supports the use of a Gamma distribution as an initial modeling choice.
+
+## Gamma GLM
+
+A Gamma GLM with a log link is used to estimate average claim severity because the response variable is strictly positive and highly right-skewed.
+
+The model includes the same risk factors as the frequency model. However, the relationships between these factors and claim severity may differ from their relationships with claim frequency.
+
+Since severity is measured as the average claim amount per policy, positive claim counts are used as weights. This gives greater weight to policies whose average severity is based on more claim observations.
+```{r}
+sev_model <- glm(
+  Severity ~
+    DriverAgeGroup +
+    VehicleAgeGroup +
+    VehPower +
+    BonusMalus +
+    LogDensity,
+
+  family = Gamma(link = "log"),
+  weights = PositiveClaims,
+  data = severity_train
+)
+
+summary(sev_model)
+
+sev_model$converged
+```
+The Gamma severity model converged successfully after 12 Fisher scoring iterations, with the residual deviance decreasing from 37,043 to 33,984.
+
+Among the selected risk factors, driver age shows the clearest statistical evidence of an association with claim severity. In particular, drivers aged 25–34 have an estimated average severity approximately 67.2% lower than drivers aged 18–24, holding the other modeled characteristics constant.
+
+In contrast, vehicle age, vehicle power, bonus-malus score, and population density do not show statistically significant associations with severity at the 5% level under the fitted model.
+
+These findings suggest that different risk factors may contribute differently to claim frequency and severity. In particular, the relatively high expected severity among younger drivers may be an important source of their higher pure premiums. However, the influence of extreme claims should be examined before drawing firm pricing conclusions.
+
+# Check Severity model's residual
+
+```{r}
+plot(
+  fitted(sev_model),
+  residuals(sev_model, type = "deviance"),
+
+  xlab = "Fitted Severity",
+  ylab = "Deviance Residuals",
+  main = "Gamma GLM Residual Diagnostics",
+
+  pch = 16,
+  cex = 0.4
+)
+
+abline(
+  h = 0,
+  col = "red",
+  lty = 2
+)
+```
+The deviance residual plot shows two distinct clusters of fitted severity values, with one concentrated around EUR 1,500–3,000 and the other around EUR 5,000–8,000.
+
+Within both clusters, several observations have large positive residuals, indicating that the model substantially underestimates some claim amounts. Meanwhile, many observations in the higher fitted severity group have negative residuals, suggesting that their observed severities are below the corresponding fitted values.
+
+These patterns indicate that the Gamma model does not fully capture all aspects of claim severity. In particular, extreme claims may influence parameter estimates and the fitted severity levels. Therefore, further investigation of large losses and additional model comparisons would be useful before applying the severity estimates to commercial pricing.
+
+```{r}
+png(
+  "figures/severity_residual_diagnostics.png",
+  width = 2400,
+  height = 1500,
+  res = 300
+)
+
+plot(
+  fitted(sev_model),
+  residuals(sev_model, type = "deviance"),
+  xlab = "Fitted Severity",
+  ylab = "Deviance Residuals",
+  main = "Gamma GLM Residual Diagnostics",
+  pch = 16,
+  cex = 0.4
+)
+
+abline(
+  h = 0,
+  col = "red",
+  lty = 2
+)
+
+dev.off()
+```
+
+
+# Annual frequency and Severity predictions
+
+The fitted Poisson and Gamma models are applied to the 133,780 policies in the testing dataset.
+
+To obtain annual claim frequency, exposure is temporarily set equal to one during prediction. This places all policies on a consistent annual basis, regardless of their original coverage periods.
+
+Meanwhile, the Gamma model estimates the expected cost of a positive-cost claim. Together, these predictions allow expected claims costs to vary according to individual driver and vehicle characteristics.
+
+```{r}
+test_annual <- testing
+test_annual$Exposure <- 1
+
+testing$PredictedFrequency <- predict(
+  freq_model,
+  newdata = test_annual,
+  type = "response"
+)
+
+testing$PredictedSeverity <- predict(
+  sev_model,
+  newdata = testing,
+  type = "response"
+)
+```
+
+# Calculate Expected Pure Premium
+
+The predicted annual claim frequency and expected claim severity are multiplied to estimate the annual pure premium for each policy.
+
+The predicted pure premium is then multiplied by the original exposure to estimate the expected claims cost during the actual coverage period. This distinction is important because annual pure premiums are used for risk comparison, while exposure-adjusted losses are used to evaluate total expected claims costs.
+$$
+\widehat{\text{Pure Premium}}_i
+=
+\widehat{\text{Frequency}}_i
+\times
+\widehat{\text{Severity}}_i
+$$
+
+$$
+\widehat{\text{Total Loss}}_i
+=
+E_i \times \widehat{\text{Pure Premium}}_i
+$$
+
+```{r}
+testing <- testing %>%
+  mutate(
+    PredictedPurePremium =
+      PredictedFrequency *
+      PredictedSeverity,
+
+    PredictedClaimCount =
+      PredictedFrequency *
+      Exposure,
+
+    PredictedTotalLoss =
+      PredictedPurePremium *
+      Exposure
+  )
+
+head(
+  testing[, c(
+    "IDpol",
+    "Exposure",
+    "PredictedFrequency",
+    "PredictedSeverity",
+    "PredictedPurePremium",
+    "PredictedTotalLoss"
+  )]
+)
+```
+The resulting predictions demonstrate how expected claims costs differ across individual policies. For example, policy 463 has a predicted annual pure premium of EUR 86.09, while policy 1323 has a predicted annual pure premium of EUR 289.71.
+
+After accounting for their respective exposures of 0.31 and 0.62 years, their expected claims costs during the observed coverage periods are EUR 26.69 and EUR 179.62.
+
+This illustrates how the model combines individual risk characteristics with the length of insurance coverage to estimate policy-level claims costs.
+
+# Model Validation
+
+## Portfolio-Average Benchmark
+A portfolio-average benchmark is constructed using the training dataset to evaluate whether the frequency-severity GLM provides additional predictive value.
+
+Unlike the GLM, this benchmark assigns the same annual expected claims cost to all policies, regardless of their individual risk characteristics. Both models are then evaluated using the same testing dataset to ensure a consistent comparison.
+
+```{r}
+baseline_frequency <- sum(
+  training$PositiveClaims
+) / sum(training$Exposure)
+
+baseline_severity <- sum(
+  training$TotalLoss
+) / sum(training$PositiveClaims)
+
+baseline_premium <-
+  baseline_frequency * baseline_severity
+
+testing$BaselinePremium <- baseline_premium
+
+baseline_premium
+```
+The portfolio-average benchmark produces an annual pure premium of EUR 172.13. Under this approach, all policies receive the same expected annual claims cost.
+
+In comparison, the frequency-severity GLM produces individual pure premiums based on each policy's risk characteristics. The following analysis examines whether this additional level of risk differentiation improves predictive performance.
+
+## Out-of-Sample Prediction Error
+
+Exposure-weighted mean squared error (MSE) is used to compare the predictive performance of the two models. Since policy exposure varies across observations, exposure is used as a weight to account for differences in coverage periods.
+
+A lower weighted MSE indicates better predictive performance under this evaluation measure. However, the results should also be considered alongside aggregate calibration and risk classification performance.
+$$
+\text{Weighted MSE}
+=
+\frac{
+\sum_{i=1}^{n}
+E_i(PP_i-\widehat{PP}_i)^2
+}{
+\sum_{i=1}^{n}E_i
+}
+$$
+
+```{r}
+baseline_mse <- weighted.mean(
+  (testing$PurePremium -
+     testing$BaselinePremium)^2,
+  w = testing$Exposure
+)
+
+glm_mse <- weighted.mean(
+  (testing$PurePremium -
+     testing$PredictedPurePremium)^2,
+  w = testing$Exposure
+)
+
+mse_improvement <- (
+  baseline_mse - glm_mse
+) / baseline_mse * 100
+
+model_comparison <- data.frame(
+  Model = c(
+    "Portfolio Average",
+    "Frequency-Severity GLM"
+  ),
+  Weighted_MSE = c(
+    baseline_mse,
+    glm_mse
+  )
+)
+
+model_comparison
+
+mse_improvement
+
+write.csv(
+  model_comparison,
+  "results/model_comparison.csv",
+  row.names = FALSE
+)
+```
+The portfolio-average benchmark produces an exposure-weighted MSE of 88,203,655, compared with 88,192,598 for the frequency-severity GLM. Although the GLM achieves a lower prediction error, the improvement is only approximately 0.013%.
+
+Therefore, the results do not demonstrate a substantial improvement in individual claims cost prediction under the selected error measure.
+
+One possible explanation is the presence of extreme claim amounts, since squared prediction errors are particularly sensitive to large losses. Nevertheless, insurance pricing also requires a model to distinguish between different levels of expected risk. Consequently, aggregate calibration and risk-group performance are examined to provide a more complete assessment of the model's practical value.
+
+# Actual vs Expected Analysis
+
+## Actual-to-Expected Loss Analysis
+
+In addition to individual prediction errors, model performance is assessed at the portfolio level by comparing total actual claims costs with total expected claims costs.
+
+The actual-to-expected (A/E) ratio provides a measure of aggregate model calibration. A ratio close to one indicates that the predicted claims costs are close to the observed claims costs for the testing portfolio.
+
+A ratio above one indicates that actual claims costs exceed expected claims costs, while a ratio below one indicates that expected claims costs exceed actual claims costs.
+$$
+A/E =
+\frac{\text{Total Actual Claims Cost}}
+{\text{Total Expected Claims Cost}}
+$$
+
+```{r}
+actual_loss <- sum(testing$TotalLoss)
+
+expected_loss <- sum(
+  testing$PredictedTotalLoss
+)
+
+ae_ratio <- actual_loss / expected_loss
+
+data.frame(
+  ActualLoss = actual_loss,
+  ExpectedLoss = expected_loss,
+  AE_Ratio = ae_ratio
+)
+```
+The testing portfolio records total actual claims costs of EUR 11.14 million, compared with expected claims costs of EUR 12.08 million under the frequency-severity GLM.
+
+The resulting A/E ratio is 0.9221, indicating that actual claims costs are approximately 7.79% below the model's expectations. In monetary terms, the model overestimates total claims costs by approximately EUR 0.94 million.
+
+Although the model provides an estimate of the overall claims cost level, this difference indicates that further calibration may be necessary. Moreover, the aggregate result alone does not show whether the model performs consistently across different risk categories. Therefore, a separate risk-group analysis is conducted.
+
+# Risk Classification
+
+To evaluate the model's ability to distinguish between different levels of insurance risk, policies are divided into five groups based on predicted annual pure premiums.
+
+The risk-group boundaries are determined using the quintiles of predicted pure premiums in the training dataset and are then applied to the testing dataset. This prevents the classification criteria from being adjusted based on observed testing results.
+
+For each group, actual and predicted claims costs are divided by total exposure to calculate annual pure premiums. In addition, group-level A/E ratios are calculated to assess calibration across different levels of predicted risk.
+```{r}
+train_annual <- training
+train_annual$Exposure <- 1
+
+training$PredictedPurePremium <-
+  predict(
+    freq_model,
+    newdata = train_annual,
+    type = "response"
+  ) *
+  predict(
+    sev_model,
+    newdata = training,
+    type = "response"
+  )
+
+risk_breaks <- quantile(
+  training$PredictedPurePremium,
+  probs = seq(0, 1, 0.2)
+)
+
+risk_breaks[1] <- -Inf
+risk_breaks[6] <- Inf
+
+stopifnot(!anyDuplicated(risk_breaks))
+
+testing$RiskGroup <- cut(
+  testing$PredictedPurePremium,
+  breaks = risk_breaks,
+  include.lowest = TRUE,
+  labels = c(
+    "1 - Lowest",
+    "2 - Low",
+    "3 - Medium",
+    "4 - High",
+    "5 - Highest"
+  )
+)
+
+table(testing$RiskGroup)
+```
+
+```{r}
+risk_summary <- testing %>%
+  group_by(RiskGroup) %>%
+  summarise(
+    Policies = n(),
+    Exposure = sum(Exposure),
+
+    ActualPurePremium =
+      sum(TotalLoss) / sum(Exposure),
+
+    PredictedPurePremium =
+      sum(PredictedTotalLoss) / sum(Exposure),
+
+    AE_Ratio =
+      sum(TotalLoss) / sum(PredictedTotalLoss),
+
+    .groups = "drop"
+  )
+
+risk_summary
+
+write.csv(
+  risk_summary,
+  "results/risk_classification.csv",
+  row.names = FALSE
+)
+```
+The five testing risk groups contain approximately 26,700 policies each, providing a relatively balanced comparison in terms of policy counts.
+
+The highest predicted risk group has an observed annual pure premium of approximately EUR 392, compared with EUR 104 for the lowest predicted risk group. This represents a difference of approximately 3.77 times, suggesting that the model captures meaningful differences between broadly defined low-risk and high-risk policies.
+
+However, the predicted pure premiums range from EUR 85.4 to EUR 458 across these two groups, representing a larger difference of approximately 5.36 times. Therefore, the model appears to overstate the level of risk differentiation between the two extreme groups in this testing sample.
+
+# Actual vs Expected Pure Premium for different risk groups
+
+```{r}
+p_risk <- ggplot(
+  risk_summary,
+  aes(x = RiskGroup, group = 1)
+) +
+
+  geom_col(
+    aes(
+      y = ActualPurePremium,
+      fill = "Actual"
+    )
+  ) +
+
+  geom_line(
+    aes(
+      y = PredictedPurePremium,
+      color = "Predicted"
+    ),
+    linewidth = 1.2
+  ) +
+
+  geom_point(
+    aes(
+      y = PredictedPurePremium,
+      color = "Predicted"
+    ),
+    size = 3
+  ) +
+
+  scale_fill_manual(
+    values = c(
+      "Actual" = "lightblue"
+    )
+  ) +
+
+  scale_color_manual(
+    values = c(
+      "Predicted" = "darkorange"
+    )
+  ) +
+
+  labs(
+    title = "Actual vs Expected Pure Premium",
+    subtitle = "Out-of-Sample Risk Classification",
+    x = "Predicted Risk Group",
+    y = "Pure Premium (EUR per Year)",
+    fill = NULL,
+    color = NULL
+  ) +
+
+  theme_minimal() +
+
+  theme(
+    legend.position = "bottom"
+  )
+
+p_risk
+
+ggsave(
+  "figures/risk_classification.png",
+  p_risk,
+  width = 9,
+  height = 5,
+  dpi = 300
+)
+```
+## Risk Differentiation
+
+The comparison between actual and predicted pure premiums shows that the model can distinguish between broad levels of insurance risk. In particular, Groups 4 and 5 have substantially higher observed claims costs than the first three groups.
+
+However, observed pure premiums remain relatively similar across Groups 1, 2, and 3, despite the gradual increase in predicted pure premiums. Therefore, the model appears more effective at identifying higher-risk policies than distinguishing between neighboring lower-risk categories.
+
+## Model Calibration
+
+Group 4 demonstrates the closest agreement between actual and predicted pure premiums, with an A/E ratio of approximately 1.04. In contrast, Groups 1 and 3 show the largest relative deviations from an A/E ratio of one.
+
+In addition, the model predicts EUR 458 per exposure year for the highest risk group, compared with an observed pure premium of approximately EUR 392. This indicates that the model overestimates claims costs for this group.
+
+## Pricing Implications
+
+Overall, the model provides a useful starting point for identifying policies with different expected claims costs. However, the differences between predicted and observed pure premiums suggest that the proposed risk categories require further calibration before being used in an actual pricing structure.
+
+# Business Recommendations
+
+## Risk-Based Pricing
+
+The highest predicted risk group has an observed pure premium approximately 3.77 times that of the lowest predicted risk group. Therefore, insurers could consider differentiated pure premiums rather than relying entirely on a uniform portfolio-average rate.
+
+## Risk Group Refinement
+
+Since the first three risk groups have similar observed claims costs, their classification boundaries and proposed rating differences should be reviewed. Combining or refining these categories may provide a more stable pricing structure.
+
+## Model Calibration
+
+The overall A/E ratio of 0.9221 indicates that predicted claims costs exceed actual claims costs. Therefore, further calibration should be considered at both the portfolio and risk-group levels, with particular attention to Groups 1 and 3.
+
+## Model Development
+
+The observed frequency overdispersion and extreme severity residuals suggest that alternative model specifications should be investigated. In particular, a Negative Binomial frequency model and sensitivity analysis of large claims could help assess the stability of the estimated pure premiums.
+
+Before commercial implementation, the estimated pure premiums would also need to be adjusted for expenses, profit targets, capital costs, and applicable regulatory requirements.
+
+# Limitations and Future Improvements
+
+## Data Representativeness
+
+The dataset reflects historical French motor insurance experience. Therefore, the estimated relationships and pure premiums may not directly represent current insurance conditions in Canada or other markets.
+
+## Data Reconciliation and Selection Bias
+
+Although 98.66% of the original policies were retained, only 73.25% of the original reported claims remained after cleaning. Consequently, excluding policies with unmatched claim information may introduce selection bias and affect the estimated claims costs.
+
+## Frequency Model Assumptions
+
+The Pearson dispersion statistic of 1.755 indicates overdispersion in the Poisson frequency model. Therefore, the model may underestimate standard errors. Future research could compare its performance with a Negative Binomial model.
+
+## Extreme Claims and Severity Modeling
+
+The maximum observed severity exceeds EUR 4 million, while several observations produce large positive deviance residuals. These extreme claims may influence severity estimation and prediction errors. Therefore, sensitivity analysis should be conducted to assess their impact without automatically excluding legitimate claims.
+
+## Predictive Performance and Calibration
+
+Although the GLM identifies differences between broad risk groups, its weighted MSE improves by only 0.013% relative to the benchmark. In addition, the overall A/E ratio of 0.9221 and differences across risk groups indicate that further model refinement and calibration are necessary.
+
+## Validation and Commercial Application
+
+The testing dataset is obtained through a random split rather than a separate future underwriting period. Therefore, time-based validation would be necessary to assess model stability over time.
+
+Furthermore, the estimated pure premiums exclude operating expenses, profit margins, capital costs, and taxes. The use of individual rating factors must also comply with applicable insurance regulations and fairness requirements.
+
+
+# Conclusion
+
+This project developed an actuarial pricing framework using 668,896 cleaned motor insurance policy records. By combining Poisson frequency and Gamma severity GLMs, annual pure premiums were estimated based on individual driver and vehicle characteristics.
+
+The analysis identifies meaningful differences in insurance risk. In particular, the highest predicted risk group has an observed annual pure premium of approximately EUR 392, compared with EUR 104 for the lowest predicted risk group. This suggests that a risk-based approach provides useful information beyond a uniform portfolio-average premium.
+
+However, the model achieves only a marginal improvement in weighted MSE, while the overall A/E ratio of 0.9221 indicates an overestimation of aggregate claims costs. Furthermore, frequency overdispersion, extreme claim amounts, and calibration differences across risk groups highlight areas requiring further improvement.
+
+Overall, this project demonstrates how statistical modeling and actuarial methods can be combined to support insurance risk classification and pure premium estimation. Although further development is required before commercial implementation, the results provide a foundation for more informed insurance pricing decisions.
